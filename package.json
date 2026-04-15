@@ -1,0 +1,20 @@
+{
+  "name": "qa-harness-template",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Batteries-included Playwright QA harness template — fork, fill in qa-harness.config.ts, run.",
+  "scripts": {
+    "install-all": "npm install --prefix automation/ui --legacy-peer-deps && npm install --prefix automation/api --legacy-peer-deps",
+    "test:api": "npm --prefix automation/api test",
+    "test:ui": "npm --prefix automation/ui test",
+    "test:all": "npm run test:api && npm run test:ui",
+    "coverage:regen": "npx tsx agents/rag/api-ui-gap.ts && npx tsx agents/rag/build-test-graph.ts && npx tsx agents/rag/analyze-ui-paths.ts && npx tsx agents/rag/build-coverage-docs.ts && npx tsx agents/rag/render-coverage-timeline.ts",
+    "filter-openapi": "npx tsx agents/rag/filter-openapi.ts",
+    "validate-baseline": "cd automation/ui && ./scripts/validate-baseline.sh",
+    "diff-report": "cd automation/ui && npx tsx scripts/build-diff-report.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "qa-harness-template example schema",
+    "version": "0.0.0",
+    "description": "Replace with your app's real OpenAPI. Generate via: npx tsx agents/rag/filter-openapi.ts"
+  },
+  "paths": {
+    "/api/v1/entity/": {
+      "get": { "summary": "list entities" },
+      "post": { "summary": "create entity" }
+    },
+    "/api/v1/entity/{id}/": {
+      "get": { "summary": "retrieve entity" },
+      "patch": { "summary": "update entity" },
+      "delete": { "summary": "delete entity" }
+    }
+  },
+  "components": {}
+}

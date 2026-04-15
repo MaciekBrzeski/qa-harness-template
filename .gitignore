@@ -1,0 +1,40 @@
+node_modules/
+.venv/
+__pycache__/
+*.log
+*.tmp
+.DS_Store
+.env
+.env.*
+!.env.example
+
+# Playwright
+automation/*/test-results/
+automation/*/playwright-report/
+automation/*/.auth/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
+# Vector store (regenerable)
+agents/rag/vectors.db
+agents/rag/vectors.db-journal
+
+# UI explorer snapshots (regenerable + huge)
+data/ui-explore/snapshots/
+data/dom-snapshots/
+
+# Per-test recorder output (regenerates on every run)
+data/api-ui-gap/per-test-requests.json
+data/ui-crud-state.json
+
+# Media — video/*.mp4 now committed for submission deliverable
+
+# Checkpoint comparison artefacts — only baselines are committed.
+# `.actual.*` files are written by compare mode when a diff is detected.
+automation/ui/baseline/**/*.actual.png
+automation/ui/baseline/**/*.actual.html
+automation/ui/baseline/**/*.actual.requests.json
+automation/ui/baseline/**/*.diff.png
+automation/ui/baseline/report.html

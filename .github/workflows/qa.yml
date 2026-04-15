@@ -1,0 +1,272 @@
+name: QA suite
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      app_docker_ref:
+        description: 'Branch / tag / SHA of the AUT Docker repo to boot'
+        required: false
+        default: main
+  repository_dispatch:
+    types: [docker-updated]
+
+# Repo-level Actions variables (Settings → Actions → Variables):
+#   APP_DOCKER_REPO   — e.g. "my-org/my-app-docker"
+#   APP_HOSTNAME      — e.g. "myapp.localhost"
+# Fall back to empty string so jobs fail loudly if the variables are not set.
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [api, ui]
+    env:
+      APP_DOCKER_REPO: ${{ vars.APP_DOCKER_REPO }}
+      APP_HOSTNAME: ${{ vars.APP_HOSTNAME }}
+    steps:
+      - name: Checkout automation repo
+        uses: actions/checkout@v4
+
+      - name: Fail fast if repo vars missing
+        run: |
+          if [[ -z "${APP_DOCKER_REPO}" || -z "${APP_HOSTNAME}" ]]; then
+            echo "::error::APP_DOCKER_REPO or APP_HOSTNAME repo variable not set. Settings → Actions → Variables."
+            exit 1
+          fi
+
+      - name: Resolve AUT docker ref
+        id: ref
+        run: |
+          REF="${{ github.event.inputs.app_docker_ref }}"
+          if [[ -z "$REF" ]]; then
+            REF="${{ github.event.client_payload.ref }}"
+          fi
+          if [[ -z "$REF" ]]; then
+            REF="main"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout AUT docker repo (${{ steps.ref.outputs.ref }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_DOCKER_REPO }}
+          ref: ${{ steps.ref.outputs.ref }}
+          path: aut-docker
+
+      - name: Map ${{ env.APP_HOSTNAME }} to 127.0.0.1
+        run: echo "127.0.0.1 ${APP_HOSTNAME}" | sudo tee -a /etc/hosts
+
+      - name: Boot AUT stack + restore seed
+        working-directory: aut-docker
+        run: ./setup.sh
+
+      - name: Wait for /api/ to become healthy
+        run: |
+          for i in {1..90}; do
+            if curl -sf "http://${APP_HOSTNAME}/api/" > /dev/null 2>&1; then
+              echo "AUT up after ${i}s"
+              curl -s "http://${APP_HOSTNAME}/api/" | head -c 400
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "AUT did not come up in 180s" >&2
+          docker compose -f aut-docker/docker-compose.yml logs --tail=100 || true
+          exit 1
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Cache ${{ matrix.suite }} node_modules + Playwright browsers
+        uses: actions/cache@v4
+        id: cache
+        with:
+          path: |
+            automation/${{ matrix.suite }}/node_modules
+            ~/.cache/ms-playwright
+          key: qa-deps-${{ matrix.suite }}-${{ runner.os }}-${{ hashFiles(format('automation/{0}/package-lock.json', matrix.suite)) }}
+          restore-keys: |
+            qa-deps-${{ matrix.suite }}-${{ runner.os }}-
+
+      - name: Install ${{ matrix.suite }} suite deps
+        working-directory: automation/${{ matrix.suite }}
+        run: |
+          if [[ "${{ steps.cache.outputs.cache-hit }}" == "true" ]]; then
+            echo "cache hit — skipping full install"
+          else
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          fi
+
+      - name: Install Playwright browsers (ui only)
+        if: matrix.suite == 'ui'
+        working-directory: automation/ui
+        run: npx playwright install --with-deps chromium
+
+      - name: Run ${{ matrix.suite }} suite
+        working-directory: automation/${{ matrix.suite }}
+        run: npx playwright test --reporter=list
+
+      # ── Visual regression (ui matrix element only) ─────────────────────
+
+      - name: Is this a main-branch push?
+        id: branch
+        if: matrix.suite == 'ui'
+        run: |
+          if [[ "${{ github.ref }}" == "refs/heads/main" && "${{ github.event_name }}" == "push" ]]; then
+            echo "is_main=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_main=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Capture baselines (main push only)
+        if: matrix.suite == 'ui' && steps.branch.outputs.is_main == 'true'
+        working-directory: automation/ui
+        run: |
+          rm -rf baseline
+          CHECKPOINT_MODE=capture npx playwright test \
+            tests/0-baseline-seeded.spec.ts \
+            tests/a-parts-category-create.spec.ts \
+            tests/h-parts-bom-ui.spec.ts \
+            tests/k-parts-pricing-ui.spec.ts \
+            --reporter=list
+
+      - name: Upload main baseline artefact
+        if: matrix.suite == 'ui' && steps.branch.outputs.is_main == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-main
+          path: |
+            automation/ui/baseline/**/*.png
+            automation/ui/baseline/**/*.html
+            automation/ui/baseline/**/*.requests.json
+            !automation/ui/baseline/**/*.actual.*
+            !automation/ui/baseline/**/*.diff.*
+            !automation/ui/baseline/report.html
+            !automation/ui/baseline/reports/**
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Emit coverage summary (main push only)
+        if: matrix.suite == 'ui' && steps.branch.outputs.is_main == 'true'
+        working-directory: agents/rag
+        run: |
+          # api-ui-gap emits coverage-summary.json next to coverage.md. Track 3
+          # of the accelerator plan consumes this file to append to the CSV.
+          npm ci --legacy-peer-deps || npm install --legacy-peer-deps
+          npx tsx api-ui-gap.ts || true
+        continue-on-error: true
+
+      - name: Append coverage-timeline row (main push only)
+        if: matrix.suite == 'ui' && steps.branch.outputs.is_main == 'true'
+        run: |
+          SUMMARY="data/api-ui-gap/coverage-summary.json"
+          if [[ ! -f "$SUMMARY" ]]; then
+            echo "no coverage-summary.json — skipping timeline update"
+            exit 0
+          fi
+          TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          COVERED=$(jq -r '.covered' "$SUMMARY")
+          TOTAL=$(jq -r '.total' "$SUMMARY")
+          RATIO=$(jq -r '.ratio' "$SUMMARY")
+          UI_COUNT=$(ls automation/ui/tests/*.spec.ts | grep -v '/_' | wc -l)
+          API_COUNT=$(ls automation/api/tests/*.spec.ts | wc -l)
+          CSV="docs/qa/snapshots/coverage-timeline.csv"
+          if [[ ! -f "$CSV" ]]; then
+            echo "timestamp,covered,total,ratio_pct,ui_specs,api_specs,sha" > "$CSV"
+          fi
+          echo "$TS,$COVERED,$TOTAL,$RATIO,$UI_COUNT,$API_COUNT,${{ github.sha }}" >> "$CSV"
+          npx tsx agents/rag/render-coverage-timeline.ts || true
+          if ! git diff --quiet "$CSV" docs/qa/snapshots/index.md; then
+            git config user.email "ci@noreply.github.com"
+            git config user.name "github-actions[bot]"
+            git add "$CSV" docs/qa/snapshots/index.md || true
+            git commit -m "ci: append coverage snapshot $TS ($COVERED/$TOTAL)" || true
+            for i in 1 2 3; do
+              git pull --rebase origin main && git push origin main && break
+              sleep 2
+            done
+          fi
+        continue-on-error: true
+
+      - name: Download latest main baseline (non-main only)
+        if: matrix.suite == 'ui' && steps.branch.outputs.is_main != 'true'
+        id: dl
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          RUN_ID=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow qa.yml \
+            --branch main \
+            --status success \
+            --limit 1 \
+            --json databaseId -q '.[0].databaseId')
+          if [[ -z "$RUN_ID" ]]; then
+            echo "::warning::no successful main run yet — baseline compare will be skipped"
+            echo "has_baseline=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Downloading baseline-main from run $RUN_ID"
+          mkdir -p automation/ui/baseline
+          gh run download "$RUN_ID" \
+            --repo "${{ github.repository }}" \
+            --name baseline-main \
+            --dir automation/ui/baseline
+          echo "has_baseline=true" >> "$GITHUB_OUTPUT"
+          find automation/ui/baseline -type f | wc -l
+
+      - name: Checkpoint baseline compare vs main
+        if: matrix.suite == 'ui' && steps.branch.outputs.is_main != 'true' && steps.dl.outputs.has_baseline == 'true'
+        id: compare
+        working-directory: automation/ui
+        run: |
+          CHECKPOINT_MODE=compare npx playwright test \
+            tests/0-baseline-seeded.spec.ts \
+            tests/a-parts-category-create.spec.ts \
+            tests/h-parts-bom-ui.spec.ts \
+            tests/k-parts-pricing-ui.spec.ts \
+            --reporter=list
+
+      - name: Build diff report
+        if: matrix.suite == 'ui' && always() && steps.compare.outcome == 'failure'
+        working-directory: automation/ui
+        run: npx tsx scripts/build-diff-report.ts || true
+
+      - name: Upload diff report on regression
+        if: matrix.suite == 'ui' && always() && steps.compare.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-diff-${{ github.run_id }}
+          path: |
+            automation/ui/baseline/report.html
+            automation/ui/baseline/**/*.actual.*
+            automation/ui/baseline/**/*.diff.png
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload test-results on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-${{ matrix.suite }}-failure-${{ github.run_id }}
+          path: |
+            automation/${{ matrix.suite }}/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: |
+          cd aut-docker
+          docker compose logs --tail=200 || true

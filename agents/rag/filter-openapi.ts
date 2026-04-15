@@ -50,8 +50,12 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.log(`[filter-openapi] fetching ${url}`);
-  const res = await fetch(url);
+  // Ensure JSON: many Django/DRF deployments default to YAML on /api/schema/.
+  const urlWithFormat = url.includes('?') ? url : `${url}?format=json`;
+  console.log(`[filter-openapi] fetching ${urlWithFormat}`);
+  const res = await fetch(urlWithFormat, {
+    headers: { Accept: 'application/json' },
+  });
   if (!res.ok) {
     console.error(`fetch failed: ${res.status} ${res.statusText}`);
     process.exit(1);
